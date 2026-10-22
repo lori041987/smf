@@ -95,6 +95,9 @@ type Configuration struct {
 	NwInstFqdnEncoding   bool                        `yaml:"nwInstFqdnEncoding" valid:"type(bool),optional"`
 	RequestedUnit        int32                       `yaml:"requestedUnit,omitempty" valid:"optional"`
 	RouterAdvertisement  *RouterAdvertisementConfig  `yaml:"routerAdvertisement" valid:"optional"` // WNC: RA config (Phase 3.2.4)
+	// #WNC PDU-DROP/CONFIG
+	// PduDrop turns on the OAM API that drops and restores PDU sessions for UE recovery tests.
+	PduDrop *PduDropConfig `yaml:"pduDrop,omitempty" valid:"optional"`
 }
 
 type Logger struct {
@@ -1074,4 +1077,34 @@ func (c *Config) GetCertKeyPath() string {
 	c.RLock()
 	defer c.RUnlock()
 	return c.Configuration.Sbi.Tls.Key
+}
+
+// #WNC PDU-DROP/CONFIG
+// PduDropConfig controls the OAM API that drops and restores PDU sessions.
+// SkipOAuth true registers the drop routes without the NRF token check.
+type PduDropConfig struct {
+	Enable    bool `yaml:"enable" valid:"type(bool),optional"`
+	SkipOAuth bool `yaml:"skipOAuth" valid:"type(bool),optional"`
+}
+
+// #WNC PDU-DROP/CONFIG
+// GetPduDropEnable returns false when the pduDrop block is missing.
+func (c *Config) GetPduDropEnable() bool {
+	c.RLock()
+	defer c.RUnlock()
+	if c.Configuration == nil || c.Configuration.PduDrop == nil {
+		return false
+	}
+	return c.Configuration.PduDrop.Enable
+}
+
+// #WNC PDU-DROP/CONFIG
+// GetPduDropSkipOAuth returns false when the pduDrop block is missing.
+func (c *Config) GetPduDropSkipOAuth() bool {
+	c.RLock()
+	defer c.RUnlock()
+	if c.Configuration == nil || c.Configuration.PduDrop == nil {
+		return false
+	}
+	return c.Configuration.PduDrop.SkipOAuth
 }

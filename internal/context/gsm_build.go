@@ -10,6 +10,100 @@ import (
 	"github.com/free5gc/smf/internal/logger"
 )
 
+// #WNC PDU-DROP/BACKOFF
+// GPRSTimer3 is the GPRS timer 3 format defined in 3GPP TS 24.008 clause 10.5.7.4a.
+// A plain timer would carry a whole number of seconds. GPRS timer 3 instead packs the
+// duration into one octet with two fields:
+//
+//	bit:    8   7   6 | 5   4   3   2   1
+//	field:  Unit      | Value
+//
+// Unit (3 bits) selects the length of one timer step, and Value (5 bits, 0-31) is the
+// number of steps. The UE computes the duration as:
+//
+//	Duration (seconds) = Value x Step
+//
+// NAS uses this format for several timers, and T3396 is one of them. The SMF sends T3396 as the
+// Back-off timer value IE (IEI 0x37) in a PDU Session Establishment Reject or a PDU Session
+// Release Command. While T3396 runs, the UE does not request a PDU session for the same DNN
+// and S-NSSAI again.
+type GPRSTimer3 struct {
+	Unit  uint8
+	Value uint8
+}
+
+// #WNC PDU-DROP/BACKOFF
+// gprsTimer3Units maps each Unit code to its step length. The step is in seconds.
+// The entries are sorted from the shortest step to the longest, so EncodeGPRSTimer3 tries
+// the finest step first. The Unit codes are therefore not in numeric order: code 3 (2 s)
+// is the shortest step, and code 0 (10 min) sits in the middle.
+// Unit code 7 means "timer deactivated" and has no step, so the table leaves it out.
+var gprsTimer3Units = []struct {
+	unit uint8
+	step uint32
+}{
+	// 2 seconds
+	{unit: 3, step: 2},
+	// 30 seconds
+	{unit: 4, step: 30},
+	// 1 minute
+	{unit: 5, step: 60},
+	// 10 minutes
+	{unit: 0, step: 600},
+	// 1 hour
+	{unit: 1, step: 3600},
+	// 10 hours
+	{unit: 2, step: 36000},
+	// 320 hours
+	{unit: 6, step: 1152000},
+}
+
+// #WNC PDU-DROP/BACKOFF
+// EncodeGPRSTimer3 picks the shortest step whose Value fits in 5 bits (at most 31), and
+// rounds the duration up to a whole number of steps. Example: 63 seconds needs 32 steps
+// of 2 seconds, which does not fit, so it becomes 3 steps of 30 seconds, which is 90 seconds.
+// Durations beyond 31 x 320 hours are capped at that value.
+// For 0 seconds it returns nil, and the caller then leaves the IE out of the message.
+func EncodeGPRSTimer3(seconds uint32) *GPRSTimer3 {
+	if seconds == 0 {
+		return nil
+	}
+	for _, u := range gprsTimer3Units {
+		value := (seconds + u.step - 1) / u.step
+		if value <= 31 {
+			return &GPRSTimer3{Unit: u.unit, Value: uint8(value)}
+		}
+	}
+	last := gprsTimer3Units[len(gprsTimer3Units)-1]
+	return &GPRSTimer3{Unit: last.unit, Value: 31}
+}
+
+// #WNC PDU-DROP/BACKOFF
+// Seconds returns Value x Step, which is the duration that the UE applies.
+// A nil timer returns 0.
+func (t *GPRSTimer3) Seconds() uint32 {
+	if t == nil {
+		return 0
+	}
+	for _, u := range gprsTimer3Units {
+		if u.unit == t.Unit {
+			return u.step * uint32(t.Value)
+		}
+	}
+	return 0
+}
+
+// #WNC PDU-DROP/BACKOFF
+// toNasBackoff builds the Back-off timer value IE with the given IEI.
+// The IE is the IEI octet, a length octet holding 1, and the GPRS timer 3 octet.
+func (t *GPRSTimer3) toNasBackoff(iei uint8) *nasType.BackoffTimerValue {
+	b := nasType.NewBackoffTimerValue(iei)
+	b.SetLen(1)
+	b.SetUnitTimerValue(t.Unit)
+	b.SetTimerValue(t.Value)
+	return b
+}
+
 func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error) {
 	m := nas.NewMessage()
 	m.GsmMessage = nas.NewGsmMessage()
@@ -194,7 +288,18 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 	return m.PlainNasEncode()
 }
 
+// #WNC PDU-DROP/BACKOFF
+// The body moved to BuildGSMPDUSessionEstablishmentRejectWithBackoff so the PDU drop reject can add
+// a Back-off timer value IE. This wrapper passes no back-off, so existing callers get the same bytes as before.
 func BuildGSMPDUSessionEstablishmentReject(smContext *SMContext, cause uint8) ([]byte, error) {
+	return BuildGSMPDUSessionEstablishmentRejectWithBackoff(smContext, cause, nil)
+}
+
+// #WNC PDU-DROP/BACKOFF
+// BuildGSMPDUSessionEstablishmentRejectWithBackoff adds the Back-off timer value IE when backoff is not nil.
+func BuildGSMPDUSessionEstablishmentRejectWithBackoff(
+	smContext *SMContext, cause uint8, backoff *GPRSTimer3,
+) ([]byte, error) {
 	m := nas.NewMessage()
 	m.GsmMessage = nas.NewGsmMessage()
 	m.GsmHeader.SetMessageType(nas.MsgTypePDUSessionEstablishmentReject)
@@ -207,6 +312,10 @@ func BuildGSMPDUSessionEstablishmentReject(smContext *SMContext, cause uint8) ([
 	pDUSessionEstablishmentReject.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
 	pDUSessionEstablishmentReject.SetPDUSessionID(uint8(smContext.PDUSessionID))
 	pDUSessionEstablishmentReject.SetCauseValue(cause)
+	if backoff != nil {
+		pDUSessionEstablishmentReject.BackoffTimerValue =
+			backoff.toNasBackoff(nasMessage.PDUSessionEstablishmentRejectBackoffTimerValueType)
+	}
 
 	return m.PlainNasEncode()
 }
@@ -216,7 +325,19 @@ func BuildGSMPDUSessionEstablishmentReject(smContext *SMContext, cause uint8) ([
 // If isTriggeredByUE is true, the PTI field of the constructed NAS message is
 // the value of smContext.Pti which is received from UE, otherwise it is 0.
 // ref. 6.3.3.2 Network-requested PDU session release procedure initiation in TS24.501.
+//
+// #WNC PDU-DROP/BACKOFF
+// The body moved to BuildGSMPDUSessionReleaseCommandWithBackoff so the graceful drop mode can add
+// a Back-off timer value IE. This wrapper passes no back-off, so existing callers get the same bytes as before.
 func BuildGSMPDUSessionReleaseCommand(smContext *SMContext, cause uint8, isTriggeredByUE bool) ([]byte, error) {
+	return BuildGSMPDUSessionReleaseCommandWithBackoff(smContext, cause, isTriggeredByUE, nil)
+}
+
+// #WNC PDU-DROP/BACKOFF
+// BuildGSMPDUSessionReleaseCommandWithBackoff adds the Back-off timer value IE when backoff is not nil.
+func BuildGSMPDUSessionReleaseCommandWithBackoff(
+	smContext *SMContext, cause uint8, isTriggeredByUE bool, backoff *GPRSTimer3,
+) ([]byte, error) {
 	m := nas.NewMessage()
 	m.GsmMessage = nas.NewGsmMessage()
 	m.GsmHeader.SetMessageType(nas.MsgTypePDUSessionReleaseCommand)
@@ -234,6 +355,10 @@ func BuildGSMPDUSessionReleaseCommand(smContext *SMContext, cause uint8, isTrigg
 		pDUSessionReleaseCommand.SetPTI(0x00)
 	}
 	pDUSessionReleaseCommand.SetCauseValue(cause)
+	if backoff != nil {
+		pDUSessionReleaseCommand.BackoffTimerValue =
+			backoff.toNasBackoff(nasMessage.PDUSessionReleaseCommandBackoffTimerValueType)
+	}
 
 	return m.PlainNasEncode()
 }

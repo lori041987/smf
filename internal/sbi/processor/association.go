@@ -226,7 +226,12 @@ func (p *Processor) releaseAllResourcesOfUPF(upf *smf_context.UPF, upfStr string
 		defer smContext.SMLock.Unlock()
 		switch smContext.State() {
 		case smf_context.Active, smf_context.ModificationPending, smf_context.PFCPModification:
-			needToSendNotify, removeContext := p.requestAMFToReleasePDUResources(smContext)
+			// #WNC PDU-DROP/GRACEFUL-RELEASE
+			// requestAMFToReleasePDUResources now takes the 5GSM cause and back-off from the caller,
+			// so the graceful drop mode can send its own values. UPF loss keeps the cause it always
+			// sent, Cause5GSMNetworkFailure (#38), with no back-off, so this path behaves as before.
+			needToSendNotify, removeContext := p.requestAMFToReleasePDUResources(
+				smContext, nasMessage.Cause5GSMNetworkFailure, nil)
 			if needToSendNotify {
 				p.SendReleaseNotification(smContext)
 			}
@@ -238,8 +243,12 @@ func (p *Processor) releaseAllResourcesOfUPF(upf *smf_context.UPF, upfStr string
 	})
 }
 
+// #WNC PDU-DROP/GRACEFUL-RELEASE
+// The 5GSM cause used to be hard-coded to Cause5GSMNetworkFailure (#38) here. The caller now chooses
+// the cause and the optional back-off timer: UPF loss passes #38 and no back-off, and the graceful drop
+// mode passes the values from its drop entry. A nil backoff leaves the Back-off timer value IE out.
 func (p *Processor) requestAMFToReleasePDUResources(
-	smContext *smf_context.SMContext,
+	smContext *smf_context.SMContext, cause uint8, backoff *smf_context.GPRSTimer3,
 ) (sendNotify bool, releaseContext bool) {
 	n1n2Request := models.N1N2MessageTransferRequest{}
 	// TS 23.502 4.3.4.2 3b. Send Namf_Communication_N1N2MessageTransfer Request, SMF->AMF
@@ -247,8 +256,7 @@ func (p *Processor) requestAMFToReleasePDUResources(
 		PduSessionId: smContext.PDUSessionID,
 		SkipInd:      true,
 	}
-	cause := nasMessage.Cause5GSMNetworkFailure
-	if buf, err := smf_context.BuildGSMPDUSessionReleaseCommand(smContext, cause, false); err != nil {
+	if buf, err := smf_context.BuildGSMPDUSessionReleaseCommandWithBackoff(smContext, cause, false, backoff); err != nil {
 		logger.MainLog.Errorf("Build GSM PDUSessionReleaseCommand failed: %+v", err)
 	} else {
 		n1n2Request.BinaryDataN1Message = buf

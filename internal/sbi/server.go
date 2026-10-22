@@ -106,6 +106,11 @@ func newRouter(s *Server) *gin.Engine {
 		}
 	}
 
+	// #WNC PDU-DROP/CONFIG
+	// The PDU drop routes are registered outside the service loop above, because pduDrop.enable
+	// and pduDrop.skipOAuth in smfcfg decide whether the routes exist and whether the routes need a token.
+	registerPduDropRoutes(router, factory.SmfConfig, s.getPduDropRoutes())
+
 	return router
 }
 

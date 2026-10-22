@@ -365,6 +365,26 @@ func initDiscAMFStubNRF() {
 		JSON(searchResult)
 }
 
+// #WNC PDU-DROP/REJECT
+// pduDropTestEntryId remembers the drop entry that initPduDropEntry adds, so the test can remove it.
+var pduDropTestEntryId string
+
+// #WNC PDU-DROP/REJECT
+// initPduDropEntry blocks DNN internet on slice 1/112232 for every UE, with reject cause 26 and no back-off.
+func initPduDropEntry() {
+	entry := &smf_context.DropEntry{
+		Mode: smf_context.DropModeGraceful,
+		Selector: smf_context.DropSelector{
+			Dnn:    "internet",
+			Snssai: models.Snssai{Sst: 1, Sd: "112232"},
+		},
+		ReleaseCause: nasMessage.Cause5GSMRegularDeactivation,
+		RejectCause:  nasMessage.Cause5GSMInsufficientResources,
+	}
+	smf_context.GetDropRegistry().Add(entry)
+	pduDropTestEntryId = entry.DropId
+}
+
 func initStubPFCP() {
 	smfContext := smf_context.GetSelf()
 	smfContext.PfcpContext, smfContext.PfcpCancelFunc = context.WithCancel(context.Background())
@@ -578,6 +598,57 @@ func TestHandlePDUSessionSMContextCreate(t *testing.T) {
 				},
 			},
 		},
+		// #WNC PDU-DROP/REJECT
+		// This case must stay last: its drop entry would also block the passing case above.
+		{
+			initFuncs: []func(){
+				initDiscUDMStubNRF, initDiscPCFStubNRF,
+				initGetSMDataStubUDM, initSMPoliciesPostStubPCF, initDiscAMFStubNRF,
+				initPduDropEntry,
+			},
+			request: models.PostSmContextsRequest{
+				JsonData: &models.SmfPduSessionSmContextCreateData{
+					Supi:         "imsi-208930000007487",
+					Pei:          "imeisv-1110000000000000",
+					Gpsi:         "msisdn-0900000000",
+					PduSessionId: 10,
+					Dnn:          "internet",
+					SNssai: &models.Snssai{
+						Sst: 1,
+						Sd:  "112232",
+					},
+					ServingNfId: "c8d0ee65-f466-48aa-a42f-235ec771cb52",
+					Guami: &models.Guami{
+						PlmnId: &models.PlmnIdNid{
+							Mcc: "208",
+							Mnc: "93",
+						},
+						AmfId: "cafe00",
+					},
+					AnType: "3GPP_ACCESS",
+					ServingNetwork: &models.PlmnIdNid{
+						Mcc: "208",
+						Mnc: "93",
+					},
+				},
+				BinaryDataN1SmMessage: buildPDUSessionEstablishmentRequest(10, 4, nasMessage.PDUSessionTypeIPv4),
+			},
+			paramStr:     "#WNC PDU-DROP/REJECT request while a drop entry blocks DNN internet\n",
+			resultStr:    "PDUSessionSMContextCreate should reject with cause 26\n",
+			responseBody: &models.PostSmContextsError{},
+			expectedHTTPRsp: &httpwrapper.Response{
+				Header: nil,
+				Status: http.StatusForbidden,
+				Body: models.PostSmContextsError{
+					JsonData: &models.SmContextCreateError{
+						Error:   &PDUSession_errors.N1SmError,
+						N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
+					},
+					BinaryDataN1SmMessage: buildPDUSessionEstablishmentReject(
+						10, 4, nasMessage.Cause5GSMInsufficientResources),
+				},
+			},
+		},
 	}
 
 	mockSmf := service.NewMockSmfAppInterface(gomock.NewController(t))
@@ -647,6 +718,9 @@ func TestHandlePDUSessionSMContextCreate(t *testing.T) {
 			}
 		})
 	}
+
+	// #WNC PDU-DROP/REJECT
+	smf_context.GetDropRegistry().Remove(pduDropTestEntryId)
 
 	err = udp.ClosePfcp()
 	require.NoError(t, err)

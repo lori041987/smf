@@ -154,6 +154,18 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
+	// #WNC PDU-DROP/REJECT
+	// A drop entry blocks new PDU sessions on its DNN and slice until DELETE /pdu-drop/:dropId removes it.
+	// The check sits after HandlePDUSessionEstablishmentRequest because that function sets smContext.Pti,
+	// and the Reject must carry the PTI of the UE's request.
+	if entry := p.pduDropRejectEntry(smContext); entry != nil {
+		smContext.Log.Infof("#WNC PDU-DROP/REJECT rejecting supi=%s dnn=%s dropId=%s cause=%d backoff=%ds",
+			smContext.Supi, smContext.Dnn, entry.DropId, entry.RejectCause, entry.EncodedBackoffSeconds)
+		p.makeEstRejectResAndReleaseSMContextWithBackoff(c, smContext,
+			entry.RejectCause, entry.Backoff, &smf_errors.N1SmError)
+		return
+	}
+
 	// Discover and new Namf_Comm client for use later
 	if problemDetails, err := p.Consumer().SendNFDiscoveryServingAMF(smContext); err != nil {
 		smContext.Log.Warnf("Send NF Discovery Serving AMF Error[%v]", err)
@@ -1138,10 +1150,26 @@ func releaseSession(smContext *smf_context.SMContext) smf_context.PFCPSessionRes
 	return smf_context.SessionReleaseSuccess
 }
 
+// #WNC PDU-DROP/REJECT
+// The body moved to makeEstRejectResAndReleaseSMContextWithBackoff so the PDU drop reject can add
+// a Back-off timer value IE. This wrapper passes no back-off, so existing callers behave as before.
 func (p *Processor) makeEstRejectResAndReleaseSMContext(
 	c *gin.Context,
 	smContext *smf_context.SMContext,
 	nasErrorCause uint8,
+	sbiError *models.SmfPduSessionExtProblemDetails,
+) {
+	p.makeEstRejectResAndReleaseSMContextWithBackoff(c, smContext, nasErrorCause, nil, sbiError)
+}
+
+// #WNC PDU-DROP/REJECT
+// makeEstRejectResAndReleaseSMContextWithBackoff adds the Back-off timer value IE to the
+// PDU Session Establishment Reject when backoff is not nil.
+func (p *Processor) makeEstRejectResAndReleaseSMContextWithBackoff(
+	c *gin.Context,
+	smContext *smf_context.SMContext,
+	nasErrorCause uint8,
+	backoff *smf_context.GPRSTimer3,
 	sbiError *models.SmfPduSessionExtProblemDetails,
 ) {
 	postSmContextsError := models.PostSmContextsError{
@@ -1151,9 +1179,10 @@ func (p *Processor) makeEstRejectResAndReleaseSMContext(
 		},
 	}
 	if buf, err := smf_context.
-		BuildGSMPDUSessionEstablishmentReject(
+		BuildGSMPDUSessionEstablishmentRejectWithBackoff(
 			smContext,
-			nasErrorCause); err != nil {
+			nasErrorCause,
+			backoff); err != nil {
 		logger.PduSessLog.Errorf("Build GSM PDUSessionEstablishmentReject failed: %+v", err)
 	} else {
 		postSmContextsError.BinaryDataN1SmMessage = buf
