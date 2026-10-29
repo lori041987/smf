@@ -168,10 +168,26 @@ type gracefulDropMode struct {
 }
 
 // #WNC PDU-DROP/GRACEFUL-RELEASE
-// Apply runs the same release steps as releaseAllResourcesOfUPF, with the entry's cause and back-off.
+// Apply deletes the PFCP session on the UPF, and then runs the same release steps as
+// releaseAllResourcesOfUPF, with the entry's cause and back-off.
 func (m *gracefulDropMode) Apply(
 	smContext *smf_context.SMContext, entry *smf_context.DropEntry,
 ) (string, error) {
+	// #WNC PDU-DROP/GRACEFUL-RELEASE
+	// releaseAllResourcesOfUPF sends no PFCP Session Deletion because its UPF is already gone. The drop
+	// keeps the UPF, so the session is deleted there first, as in TS 23.502 4.3.4.2 step 1b. Without this,
+	// the UPF kept an orphan session, its next Session Report got SEID 0 back from the SMF, and in live
+	// test10 that answer crashed the UPF.
+	if status := releaseSession(smContext); status != smf_context.SessionReleaseSuccess {
+		smContext.SetState(smf_context.Active)
+		err := fmt.Errorf("PFCP Session Deletion failed with status %s", status)
+		smContext.Log.Errorf("#WNC PDU-DROP/GRACEFUL-RELEASE dropId=%s release failed, "+
+			"no Release Command sent: %v", entry.DropId, err)
+		return "release-failed", err
+	}
+	m.p.ReleaseChargingSession(smContext)
+	smContext.Log.Infof("#WNC PDU-DROP/GRACEFUL-RELEASE dropId=%s PFCP session deleted on the UPF", entry.DropId)
+
 	needToSendNotify, removeContext := m.p.requestAMFToReleasePDUResources(
 		smContext, entry.ReleaseCause, entry.Backoff)
 	if needToSendNotify {
