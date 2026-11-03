@@ -466,21 +466,48 @@ func deletePfcpSession(upf *smf_context.UPF, ctx *smf_context.SMContext, resCh c
 	}
 
 	rsp := rcvMsg.PfcpMessage.Body.(pfcp.PFCPSessionDeletionResponse)
-	if rsp.Cause != nil && rsp.Cause.CauseValue == pfcpType.CauseRequestAccepted {
+	status, notFound := deletionStatus(rsp.Cause)
+	switch {
+	case notFound:
+		// #WNC LOST-RELEASE-COMPLETE/NOT-FOUND
+		// The session to be removed is already gone, so the release succeeds. The answer is still
+		// abnormal, because it can also mean that the SMF looked up the wrong session.
+		upSeid := ctx.PFCPContext[upf.NodeID.ResolveNodeIdToIp().String()].RemoteSEID
+		ctx.Log.Warnf("#WNC LOST-RELEASE-COMPLETE/NOT-FOUND UPF[%s] has no session for UP SEID %#x; "+
+			"the UPF session is already gone, so the release continues",
+			upf.NodeID.ResolveNodeIdToIp(), upSeid)
+		resCh <- SendPfcpResult{Status: status}
+	case status == smf_context.SessionReleaseSuccess:
 		logger.PduSessLog.Info("Received PFCP Session Deletion Accepted Response")
-		resCh <- SendPfcpResult{
-			Status: smf_context.SessionReleaseSuccess,
-		}
+		resCh <- SendPfcpResult{Status: status}
 		if rsp.UsageReport != nil {
 			SEID := rcvMsg.PfcpMessage.Header.SEID
 			upfNodeID := ctx.GetNodeIDByLocalSEID(SEID)
 			ctx.HandleReports(nil, nil, rsp.UsageReport, upfNodeID, "")
 		}
-	} else {
+	default:
 		logger.PduSessLog.Warn("Received PFCP Session Deletion Not Accepted Response")
 		resCh <- SendPfcpResult{
-			Status: smf_context.SessionReleaseFailed,
-			Err:    fmt.Errorf("cause[%d] if not request accepted", rsp.Cause.CauseValue),
+			Status: status,
+			Err:    fmt.Errorf("PFCP Session Deletion not accepted, cause %+v", rsp.Cause),
 		}
+	}
+}
+
+// #WNC LOST-RELEASE-COMPLETE/NOT-FOUND
+// deletionStatus maps the cause of a PFCP Session Deletion Response to a release status. The cause
+// "Session context not found" means that the session to be removed is already gone, so the release
+// succeeds, and the second return value is true so that the caller logs the abnormal answer.
+func deletionStatus(cause *pfcpType.Cause) (smf_context.PFCPSessionResponseStatus, bool) {
+	if cause == nil {
+		return smf_context.SessionReleaseFailed, false
+	}
+	switch cause.CauseValue {
+	case pfcpType.CauseRequestAccepted:
+		return smf_context.SessionReleaseSuccess, false
+	case pfcpType.CauseSessionContextNotFound:
+		return smf_context.SessionReleaseSuccess, true
+	default:
+		return smf_context.SessionReleaseFailed, false
 	}
 }

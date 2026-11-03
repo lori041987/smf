@@ -1,12 +1,14 @@
 package processor
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -1002,10 +1004,18 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 		}
 	}
 
-	if !smContext.CheckState(smf_context.InActive) {
-		smContext.SetState(smf_context.PFCPModification)
+	// #WNC LOST-RELEASE-COMPLETE/SKIP-PFCP
+	// In InActivePending the UPF session is already deleted, so only the PFCP Session Deletion is skipped.
+	// The cleanup above and RemoveSMContextFromAllNF at the end of this function still run.
+	var pfcpResponseStatus smf_context.PFCPSessionResponseStatus
+	if upfSessionAlreadyDeleted(smContext) {
+		pfcpResponseStatus = smf_context.SessionReleaseSuccess
+	} else {
+		if !smContext.CheckState(smf_context.InActive) {
+			smContext.SetState(smf_context.PFCPModification)
+		}
+		pfcpResponseStatus = releaseSession(smContext)
 	}
-	pfcpResponseStatus := releaseSession(smContext)
 
 	switch pfcpResponseStatus {
 	case smf_context.SessionReleaseSuccess:
@@ -1102,9 +1112,16 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
 		}
 	}
 
-	smContext.SetState(smf_context.PFCPModification)
-
-	pfcpResponseStatus := releaseSession(smContext)
+	// #WNC LOST-RELEASE-COMPLETE/SKIP-PFCP
+	// A new Establishment Request reused the PSI of this SM context. If this context is in InActivePending,
+	// its UPF session is already deleted, so no PFCP Session Deletion is sent.
+	var pfcpResponseStatus smf_context.PFCPSessionResponseStatus
+	if upfSessionAlreadyDeleted(smContext) {
+		pfcpResponseStatus = smf_context.SessionReleaseSuccess
+	} else {
+		smContext.SetState(smf_context.PFCPModification)
+		pfcpResponseStatus = releaseSession(smContext)
+	}
 
 	switch pfcpResponseStatus {
 	case smf_context.SessionReleaseSuccess:
@@ -1139,15 +1156,48 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
 	}
 }
 
+// #WNC LOST-RELEASE-COMPLETE/SKIP-PFCP
+// releaseTunnel is ReleaseTunnel. Tests replace it to count the PFCP Session Deletions that releaseSession
+// would send, without a UPF.
+var releaseTunnel = ReleaseTunnel
+
 func releaseSession(smContext *smf_context.SMContext) smf_context.PFCPSessionResponseStatus {
 	smContext.SetState(smf_context.PFCPModification)
 
-	for _, res := range ReleaseTunnel(smContext) {
+	for _, res := range releaseTunnel(smContext) {
 		if res.Status != smf_context.SessionReleaseSuccess {
 			return res.Status
 		}
 	}
 	return smf_context.SessionReleaseSuccess
+}
+
+// #WNC LOST-RELEASE-COMPLETE/SKIP-PFCP
+// upfSessionAlreadyDeleted reports whether the UPF session of this PDU session is already gone. The SMF
+// sets InActivePending only after the UPF accepted a PFCP Session Deletion, after a pdu-drop deleted the
+// session, or after the UPF association was lost. A release that arrives in this state means that the
+// UE's PDU Session Release Complete did not reach the SMF. A second deletion would carry a UP SEID that
+// the UPF may already have given to another PDU session, so the caller must not send one.
+func upfSessionAlreadyDeleted(smContext *smf_context.SMContext) bool {
+	if !smContext.CheckState(smf_context.InActivePending) {
+		return false
+	}
+	smContext.Log.Warnf("#WNC LOST-RELEASE-COMPLETE/SKIP-PFCP release in InActivePending: "+
+		"PDU Session Release Complete was not received and the UPF session is already deleted, "+
+		"so no PFCP Session Deletion is sent to the stale UP SEID [%s]", staleUpSeids(smContext))
+	return true
+}
+
+// #WNC LOST-RELEASE-COMPLETE/SKIP-PFCP
+// staleUpSeids lists the UP SEID that the SMF still holds for each UPF, as "<UPF IP>=<UP SEID>", for the
+// log line in upfSessionAlreadyDeleted.
+func staleUpSeids(smContext *smf_context.SMContext) string {
+	parts := make([]string, 0, len(smContext.PFCPContext))
+	for nodeIP, pfcpCtx := range smContext.PFCPContext {
+		parts = append(parts, fmt.Sprintf("%s=%#x", nodeIP, pfcpCtx.RemoteSEID))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
 }
 
 // #WNC PDU-DROP/REJECT
@@ -1216,27 +1266,50 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 		}
 
 		smContext.T3592 = smf_context.NewTimer(t3592.ExpireTime, t3592.MaxRetryTimes, func(expireTimes int32) {
-			smContext.SMLock.Lock()
-			rspData, errMsgTransfer := p.Consumer().
-				N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
-			if errMsgTransfer != nil {
-				logger.ConsumerLog.Warnf("N1N2MessageTransfer for GSMPDUSessionReleaseCommand failed: %+v", errMsgTransfer)
-				return
-			}
-
-			if rspData.Cause == models.N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED {
-				smContext.Log.Warnf("%v", rspData.Cause)
-			}
-
-			smContext.SMLock.Unlock()
+			p.resendReleaseCommand(ctx, smContext, n1n2Request)
 		}, func() {
-			smContext.Log.Warn("T3592 Expires 3 times, abort notification procedure")
-			smContext.SMLock.Lock()
-			smContext.T3592 = nil
-			p.SendReleaseNotification(smContext)
-			smContext.SMLock.Unlock()
+			p.releaseOnLastT3592Expiry(smContext)
 		})
 	}
+}
+
+// #WNC LOST-RELEASE-COMPLETE/T3592-UNLOCK
+// resendReleaseCommand runs on each T3592 expiry before the last one. It used to return on an
+// N1N2MessageTransfer error with SMLock still held, so every later request for this PDU session waited
+// for ever. The deferred Unlock now runs on every return.
+func (p *Processor) resendReleaseCommand(
+	ctx context.Context, smContext *smf_context.SMContext, n1n2Request models.N1N2MessageTransferRequest,
+) {
+	smContext.SMLock.Lock()
+	defer smContext.SMLock.Unlock()
+
+	rspData, errMsgTransfer := p.Consumer().
+		N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
+	if errMsgTransfer != nil || rspData == nil {
+		logger.ConsumerLog.Warnf("N1N2MessageTransfer for GSMPDUSessionReleaseCommand failed: %+v", errMsgTransfer)
+		return
+	}
+
+	if rspData.Cause == models.N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED {
+		smContext.Log.Warnf("%v", rspData.Cause)
+	}
+}
+
+// #WNC LOST-RELEASE-COMPLETE/T3592-LAST-EXPIRY
+// releaseOnLastT3592Expiry runs when T3592 expires for the last time. TS 24.501 clause 6.3.3.5 says that
+// the SMF shall then abort the procedure and perform a local release of the PDU session. The SMF used to
+// send only the RELEASED notification and keep the SM context. The AMF answers RELEASED by deleting only
+// its own record (TS 29.502 clause 5.2.2.5.1), so nothing removed the SMF's SM context.
+// RemoveSMContextFromAllNF with sendNotification true releases the SM context and then sends RELEASED.
+func (p *Processor) releaseOnLastT3592Expiry(smContext *smf_context.SMContext) {
+	smContext.SMLock.Lock()
+	defer smContext.SMLock.Unlock()
+
+	smContext.T3592 = nil
+	smContext.Log.Warnf("#WNC LOST-RELEASE-COMPLETE/T3592-LAST-EXPIRY T3592 expired for the last time "+
+		"in state %s: PDU Session Release Complete was not received, so the SM context is released locally",
+		smContext.State())
+	p.RemoveSMContextFromAllNF(smContext, true)
 }
 
 func (p *Processor) sendGSMPDUSessionModificationCommand(smContext *smf_context.SMContext, nasPdu []byte) {

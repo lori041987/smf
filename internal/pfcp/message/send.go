@@ -341,11 +341,29 @@ func SendPfcpSessionDeletionRequest(
 
 	localSEID := ctx.PFCPContext[nodeIDtoIP.String()].LocalSEID
 	if resMsg.PfcpMessage.Header.SEID != localSEID {
+		// #WNC LOST-RELEASE-COMPLETE/NOT-FOUND
+		// A UPF that has no session for the UP SEID answers with SEID 0, so the SEID check would reject the
+		// answer before its cause is read. deletePfcpSession decides what that cause means.
+		if isDeletionSessionNotFound(resMsg) {
+			return resMsg, nil
+		}
 		return resMsg, fmt.Errorf("received unexpected SEID response message: %+v, exptcted: %d",
 			resMsg.PfcpMessage.Header, localSEID)
 	}
 
 	return resMsg, nil
+}
+
+// #WNC LOST-RELEASE-COMPLETE/NOT-FOUND
+// isDeletionSessionNotFound reports whether a PFCP Session Deletion Response says that the UPF has no
+// session for the UP SEID in the request. The UPF then sends header SEID 0 and the cause "Session context
+// not found", as NFs/upf/internal/pfcp/session.go does.
+func isDeletionSessionNotFound(msg *pfcpUdp.Message) bool {
+	if msg == nil || msg.PfcpMessage == nil || msg.PfcpMessage.Header.SEID != 0 {
+		return false
+	}
+	rsp, ok := msg.PfcpMessage.Body.(pfcp.PFCPSessionDeletionResponse)
+	return ok && rsp.Cause != nil && rsp.Cause.CauseValue == pfcpType.CauseSessionContextNotFound
 }
 
 // Deprecated: PFCP Session Deletion Procedure should be initiated by the CP function
